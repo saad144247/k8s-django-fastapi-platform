@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "celery-worker-service"
+version = "0.1.0"
+description = "Celery background worker consuming SQS/Redis queues and persisting to PostgreSQL and S3"
+requires-python = ">=3.12"
+dependencies = [
+    "celery[redis,sqs]>=5.4.0",
+    "redis>=5.2.0",
+    "boto3>=1.35.0",
+    "psycopg[binary]>=3.2.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["worker*"]

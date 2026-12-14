@@ -1,0 +1,139 @@
+name: CI/CD Pipeline - Django, FastAPI, Worker, Terraform & EKS
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_OWNER: ${{ github.repository_owner }}
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: k8s-platform-prod-eks
+  K8S_NAMESPACE: platform-prod
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and verify syntax/imports
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ./django_service
+          pip install -e ./fastapi_service
+          pip install -e ./worker_service
+          python -m compileall django_service fastapi_service worker_service
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Terraform format and validate
+        working-directory: ./terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false
+          terraform validate
+
+  build-and-push-images:
+    needs: validate-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Django image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./django_service
+          file: ./django_service/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/django-core-service:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/django-core-service:latest
+
+      - name: Build and push FastAPI image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./fastapi_service
+          file: ./fastapi_service/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/fastapi-async-service:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/fastapi-async-service:latest
+
+      - name: Build and push Celery Worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./worker_service
+          file: ./worker_service/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/celery-worker-service:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/celery-worker-service:latest
+
+  deploy-to-eks:
+    needs: build-and-push-images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for Amazon EKS
+        run: |
+          aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER_NAME }}
+
+      - name: Apply Kubernetes manifests and roll out new images
+        run: |
+          kubectl apply -f k8s/namespace.yml
+          kubectl apply -f k8s/configmap-secrets.yml
+          kubectl apply -f k8s/pgbouncer-deployment.yml
+          kubectl apply -f k8s/django-deployment.yml
+          kubectl apply -f k8s/fastapi-deployment.yml
+          kubectl apply -f k8s/worker-deployment.yml
+          kubectl apply -f k8s/hpa.yml
+
+          kubectl -n ${{ env.K8S_NAMESPACE }} set image deployment/django-deployment \
+            django=${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/django-core-service:${{ github.sha }}
+
+          kubectl -n ${{ env.K8S_NAMESPACE }} set image deployment/fastapi-deployment \
+            fastapi=${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/fastapi-async-service:${{ github.sha }}
+
+          kubectl -n ${{ env.K8S_NAMESPACE }} set image deployment/worker-deployment \
+            worker=${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/celery-worker-service:${{ github.sha }}
+
+          kubectl -n ${{ env.K8S_NAMESPACE }} rollout status deployment/django-deployment --timeout=300s
+          kubectl -n ${{ env.K8S_NAMESPACE }} rollout status deployment/fastapi-deployment --timeout=300s
+          kubectl -n ${{ env.K8S_NAMESPACE }} rollout status deployment/worker-deployment --timeout=300s
